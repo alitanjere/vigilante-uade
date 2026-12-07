@@ -95,6 +95,41 @@ def visible(page, selector):
         return False
 
 
+JS_EN_PANTALLA = r"""
+(sel) => {
+  for (const el of document.querySelectorAll(sel)) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
+    const arriba = document.elementFromPoint(x, y);
+    if (arriba && (arriba === el || el.contains(arriba) || arriba.parentElement === el.parentElement)) {
+      el.setAttribute('data-robot-activo', sel);
+      return true;
+    }
+  }
+  return false;
+}
+"""
+
+
+def en_pantalla(page, selector):
+    """True solo si el campo está realmente a la vista (Microsoft deja los otros pasos escondidos al costado)."""
+    try:
+        return bool(page.evaluate(JS_EN_PANTALLA, selector))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def llenar(page, selector, valor):
+    campo = page.locator(f'[data-robot-activo="{selector}"]').first
+    campo.click()
+    campo.fill(valor)
+    if not campo.input_value():
+        campo.press_sequentially(valor, delay=40)
+    time.sleep(0.5)
+
+
 def clic_principal(page):
     for sel in ("#idSIButton9", "[data-testid=primaryButton]", "input[type=submit]", "button[type=submit]"):
         if visible(page, sel):
@@ -127,18 +162,13 @@ def login_microsoft(page):
         ):
             raise Problema("Microsoft pidió una verificación extra (código o aprobación). El robot no puede hacerla solo.")
 
-        # Primero la contraseña: en esa pantalla el campo del mail sigue "visible" para el navegador
-        if visible(page, "input[name=passwd]") or ("ESCRIBIR CONTRASENA" in texto or "ENTER PASSWORD" in texto):
-            campo = page.locator("input[name=passwd]:visible, input[type=password]:visible").first
-            campo.click()
-            campo.fill(PASSWORD)
-            if not campo.input_value():
-                campo.press_sequentially(PASSWORD, delay=40)
-            time.sleep(0.5)
+        # Microsoft tiene los campos de mail y contraseña cargados a la vez: uso solo el que está a la vista
+        if en_pantalla(page, "input[name=passwd]"):
+            llenar(page, "input[name=passwd]", PASSWORD)
             clic_principal(page)
             continue
-        if visible(page, "input[name=loginfmt]"):
-            page.fill("input[name=loginfmt]", EMAIL)
+        if en_pantalla(page, "input[name=loginfmt]"):
+            llenar(page, "input[name=loginfmt]", EMAIL)
             clic_principal(page)
             continue
         if "ELIJA UNA CUENTA" in texto or "ELEGIR UNA CUENTA" in texto or "PICK AN ACCOUNT" in texto:
@@ -152,7 +182,9 @@ def login_microsoft(page):
                 page.check("#KmsiCheckboxField")
             clic_principal(page)
             continue
-        clic_principal(page)
+        # Pantalla intermedia sin campos (por ejemplo, un aviso): sigo adelante
+        if not page.locator("input[name=loginfmt], input[name=passwd]").count():
+            clic_principal(page)
     raise Problema("No pude terminar el login de Microsoft (la pantalla de login puede haber cambiado).")
 
 
