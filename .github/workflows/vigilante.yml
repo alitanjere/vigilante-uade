@@ -1,0 +1,73 @@
+name: Vigilante UADE
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # cada 5 minutos (GitHub a veces lo atrasa unos minutos)
+  workflow_dispatch:         # botón "Run workflow" para probarlo a mano
+
+concurrency:
+  group: vigilante
+  cancel-in-progress: false
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TURNO: "MAÑANA"
+      ANIO: "SEGUNDO AÑO"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar navegador
+        run: |
+          pip install -q playwright
+          python -m playwright install --with-deps chromium > /dev/null
+
+      - name: Recuperar sesión guardada
+        uses: actions/cache/restore@v4
+        with:
+          path: estado/sesion.enc
+          key: sesion-${{ github.run_id }}
+          restore-keys: sesion-
+
+      - name: Desencriptar sesión
+        env:
+          CLAVE: ${{ secrets.UADE_PASSWORD }}
+        run: |
+          mkdir -p estado
+          if [ -f estado/sesion.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -in estado/sesion.enc -out estado/sesion.json -pass env:CLAVE 2>/dev/null || rm -f estado/sesion.json
+            rm -f estado/sesion.enc
+          fi
+
+      - name: Revisar vacantes
+        env:
+          UADE_EMAIL: ${{ secrets.UADE_EMAIL }}
+          UADE_PASSWORD: ${{ secrets.UADE_PASSWORD }}
+          UADE_USUARIO: ${{ secrets.UADE_USUARIO }}
+          UADE_PASSWORD_PIA: ${{ secrets.UADE_PASSWORD_PIA }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python vigilante.py
+
+      - name: Encriptar sesión
+        if: always()
+        env:
+          CLAVE: ${{ secrets.UADE_PASSWORD }}
+        run: |
+          if [ -f estado/sesion.json ]; then
+            openssl enc -aes-256-cbc -pbkdf2 -salt -in estado/sesion.json -out estado/sesion.enc -pass env:CLAVE
+            rm -f estado/sesion.json
+          fi
+
+      - name: Guardar sesión
+        if: always() && hashFiles('estado/sesion.enc') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: estado/sesion.enc
+          key: sesion-${{ github.run_id }}
