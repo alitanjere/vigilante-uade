@@ -35,6 +35,8 @@ ANIO = os.environ.get("ANIO", "SEGUNDO AÑO")
 URL_INICIO = os.environ.get("URL_INICIO", "https://inscripciones.uade.edu.ar/")
 ORIGEN_PIA = os.environ.get("ORIGEN_PIA", "https://inscripcionespia.uade.edu.ar")
 MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+# Aviso cuando NO hay vacantes: "siempre" (cada revisión, en silencio), "hora" (~1 por hora) o "dia" (1 por día)
+AVISO_SIN_VACANTES = os.environ.get("AVISO_SIN_VACANTES", "siempre").strip().lower()
 ESTADO = "estado/sesion.json"
 
 AHORA = datetime.datetime.now(ZoneInfo("America/Argentina/Buenos_Aires"))
@@ -379,8 +381,16 @@ def main():
                 ntfy("Prueba OK: el robot funciona",
                      f"Entró bien y leyó la tabla. Vacantes ahora: {total}. Va a revisar solo cada ~5 minutos.",
                      3, "white_check_mark", imagen=captura)
-            elif AHORA.hour == 10 and AHORA.minute < 8:
-                ntfy("UADE: sigo buscando", f"Todo en orden. Vacantes ahora: {total}.", 2, "eyes")
+            elif (
+                AVISO_SIN_VACANTES == "siempre"
+                or (AVISO_SIN_VACANTES == "hora" and AHORA.minute < 6)
+                or (AVISO_SIN_VACANTES == "dia" and AHORA.hour == 10 and AHORA.minute < 8)
+            ):
+                resumen = "\n".join(
+                    f"Pack {f['pack']} ({f['turno']}, {f['anio']}): {f['vacantes']} vacantes" for f in filas
+                )
+                # Prioridad 1 = llega en silencio (sin sonido ni vibración)
+                ntfy(f"Sin vacantes · {AHORA:%H:%M}", resumen + "\nSigo revisando cada ~5 min.", 1, "hourglass")
 
         except Exception as e:  # noqa: BLE001
             if isinstance(e, Problema):
