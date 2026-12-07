@@ -127,12 +127,18 @@ def login_microsoft(page):
         ):
             raise Problema("Microsoft pidió una verificación extra (código o aprobación). El robot no puede hacerla solo.")
 
-        if visible(page, "input[name=loginfmt]"):
-            page.fill("input[name=loginfmt]", EMAIL)
+        # Primero la contraseña: en esa pantalla el campo del mail sigue "visible" para el navegador
+        if visible(page, "input[name=passwd]") or ("ESCRIBIR CONTRASENA" in texto or "ENTER PASSWORD" in texto):
+            campo = page.locator("input[name=passwd]:visible, input[type=password]:visible").first
+            campo.click()
+            campo.fill(PASSWORD)
+            if not campo.input_value():
+                campo.press_sequentially(PASSWORD, delay=40)
+            time.sleep(0.5)
             clic_principal(page)
             continue
-        if visible(page, "input[name=passwd]"):
-            page.fill("input[name=passwd]", PASSWORD)
+        if visible(page, "input[name=loginfmt]"):
+            page.fill("input[name=loginfmt]", EMAIL)
             clic_principal(page)
             continue
         if "ELIJA UNA CUENTA" in texto or "ELEGIR UNA CUENTA" in texto or "PICK AN ACCOUNT" in texto:
