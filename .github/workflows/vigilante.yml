@@ -24,6 +24,7 @@ jobs:
       DURACION_MIN: "330"     # cada turno de vigilancia dura 5,5 horas y después se relanza solo
       INTERVALO_SEG: "240"    # revisa cada ~4 minutos
       AVISO_SIN_VACANTES: "siempre"
+      AUTO_INSCRIBIR: "si"    # si hay vacante: carrito, confirmar, términos y Finalizar (te inscribe solo)
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Ver si ya hay otro vigilante corriendo
@@ -101,6 +102,10 @@ jobs:
           path: estado/sesion.enc
           key: sesion-${{ github.run_id }}
 
+      - name: Apagar el vigilante si ya te inscribió
+        if: always() && hashFiles('inscripto.ok') != ''
+        run: gh workflow disable vigilante.yml -R "$GITHUB_REPOSITORY"
+
       - name: Relanzar el vigilante
-        if: always() && steps.chequeo.outputs.seguir == 'si' && env.PRUEBA != 'si'
+        if: always() && steps.chequeo.outputs.seguir == 'si' && env.PRUEBA != 'si' && hashFiles('inscripto.ok') == ''
         run: gh workflow run vigilante.yml -R "$GITHUB_REPOSITORY" --ref main -f prueba=no
