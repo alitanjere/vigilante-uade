@@ -7,6 +7,9 @@ Qué hace:
   3. Elige turno y año, toca Buscar y lee la columna Vacantes.
   4. Si hay vacantes, te manda una notificación urgente al celular por ntfy.
 
+Si AUTO_INSCRIBIR=si y aparece una vacante: toca el carrito, confirma el carrito, acepta los términos
+y aprieta Finalizar (te inscribe). Manda una captura de cada paso y, si termina bien, apaga el vigilante.
+
 Modo prueba (PRUEBA=si): una sola revisión y te manda "Prueba OK" con captura.
 Modo continuo (PRUEBA=no): repite Buscar cada INTERVALO_SEG durante DURACION_MIN minutos.
 
@@ -44,6 +47,8 @@ DURACION_MIN = float(os.environ.get("DURACION_MIN", "330"))
 INTERVALO_SEG = int(os.environ.get("INTERVALO_SEG", "240"))
 # Aviso cuando NO hay vacantes: "siempre" (cada revisión, en silencio), "hora" (~1 por hora) o "dia" (1 por día)
 AVISO_SIN_VACANTES = os.environ.get("AVISO_SIN_VACANTES", "siempre").strip().lower()
+AUTO_INSCRIBIR = os.environ.get("AUTO_INSCRIBIR", "no").strip().lower() == "si"
+MARCA_INSCRIPTO = "inscripto.ok"  # si existe, el workflow no se relanza (ya te inscribió)
 ESTADO = "estado/sesion.json"
 
 def ahora():
@@ -303,9 +308,13 @@ JS_LEER_VACANTES = r"""
   const tabla = header.closest('table');
   return [...tabla.querySelectorAll('tr')]
     .filter(tr => tr !== filaHeader && tr.children.length > iVac)
-    .map(tr => {
+    .map((tr, n) => {
       const c = i => (i >= 0 && tr.children[i]) ? tr.children[i].textContent.replace(/\s+/g, ' ').trim() : '';
+      tr.setAttribute('data-robot-fila', String(n));
+      const carrito = tr.querySelector('input[id*="btnCarrito"], input[name$="$btnCarrito"], input[title*="Carrito" i], a[title*="Carrito" i]');
       return {
+        fila: n,
+        carrito: !!carrito,
         pack: c(idx('PACK')),
         descripcion: c(idx('DESCRIPCIÓN')) || c(idx('DESCRIPCION')),
         turno: c(idx('TURNO')),
@@ -354,6 +363,117 @@ def buscar_vacantes(pia):
     return filas
 
 
+# ---------------- Inscripción automática ----------------
+JS_ACEPTAR_TERMINOS = r"""
+() => {
+  const norm = s => (s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  let n = 0;
+  for (const c of document.querySelectorAll('input[type=checkbox]')) {
+    const zona = norm((c.id || '') + ' ' + (c.name || '') + ' ' + (c.closest('label, td, div, span, p')?.textContent || ''));
+    if (/TERMINO|ACEPTO|CONOCIMIENTO/.test(zona) && !/BORRAR|ELIMINAR/.test(zona) && !c.checked) {
+      c.click();
+      n++;
+    }
+  }
+  return n;
+}
+"""
+
+TEXTO_EXITO = re.compile(r"(INSCRIPCION|INSCRIPTO).{0,40}(REALIZ|FINALIZ|REGISTR|COMPLET|CONFIRM|EXITO)|EXITOSA|CORRECTAMENTE", re.I)
+
+
+def aceptar_cartelitos(pia):
+    """Acepta los carteles propios de la página (condiciones del pack, '¿Desea continuar?')."""
+    botones = pia.locator(
+        ".ui-dialog:visible button, [role=dialog]:visible button, .modal.in button, .modal.show button"
+    ).filter(has_text=re.compile(r"^\s*(aceptar|confirmar|continuar|s[ií])\s*$", re.I))
+    try:
+        if botones.count():
+            botones.first.click(timeout=3000)
+            esperar(pia, 1.5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def foto(pia):
+    try:
+        return pia.screenshot(full_page=True)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def visible_primero(pia, selector):
+    loc = pia.locator(selector)
+    for i in range(min(loc.count(), 5)):
+        try:
+            if loc.nth(i).is_visible():
+                return loc.nth(i)
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def inscribir(pia, fila):
+    """Carrito -> Confirmar carrito -> términos -> Finalizar. Devuelve el texto final de la página."""
+    pia.on("dialog", lambda d: d.accept())  # los confirm()/alert() de la página se aceptan
+
+    etapa("inscribir: agregar al carrito")
+    carrito = pia.locator(
+        f'tr[data-robot-fila="{fila["fila"]}"] input[id*="btnCarrito"], '
+        f'tr[data-robot-fila="{fila["fila"]}"] input[name$="$btnCarrito"], '
+        f'tr[data-robot-fila="{fila["fila"]}"] input[title*="Carrito" i]'
+    ).first
+    if not carrito.count():
+        raise Problema("Hay vacante pero la fila del pack no tiene el botón del carrito.")
+    carrito.click()
+    esperar(pia, 2)
+    aceptar_cartelitos(pia)
+
+    etapa("inscribir: confirmar carrito")
+    confirmar = None
+    for _ in range(15):
+        confirmar = visible_primero(pia, 'input[name$="btnConfirmarCarrito"], input[value="Confirmar Carrito" i], a:has-text("Confirmar Carrito"), button:has-text("Confirmar Carrito")')
+        if confirmar:
+            break
+        aceptar_cartelitos(pia)
+        time.sleep(2)
+    if not confirmar:
+        raise Problema("Agregué el pack al carrito pero no apareció el botón \"Confirmar Carrito\".")
+    confirmar.click()
+    esperar(pia, 3)
+
+    # Puede haber una pantalla de términos con "Continuar" y después la de Finalizar
+    apreto_finalizar = False
+    for _ in range(8):
+        aceptar_cartelitos(pia)
+        texto = sin_acentos(pia.inner_text("body")[:6000])
+        if apreto_finalizar and (TEXTO_EXITO.search(texto) or not visible_primero(pia, 'input[name$="btnFinalizar"]')):
+            return pia.inner_text("body")[:1500]
+        marcados = pia.evaluate(JS_ACEPTAR_TERMINOS)
+        if marcados:
+            time.sleep(1)
+        finalizar = visible_primero(pia, 'input[name$="btnFinalizar"], input[value="Finalizar" i], button:has-text("Finalizar"), a:has-text("Finalizar")')
+        if finalizar and not apreto_finalizar:
+            etapa("inscribir: finalizar")
+            ntfy("UADE: llegué a la pantalla final", "Carrito confirmado y términos aceptados. Aprieto Finalizar ahora.", 4, "hourglass_flowing_sand", imagen=foto(pia))
+            finalizar.click()
+            apreto_finalizar = True
+            esperar(pia, 4)
+            continue
+        if finalizar and apreto_finalizar:
+            raise Problema("Apreté Finalizar pero la página sigue pidiendo Finalizar (puede que falte algo).")
+        continuar = visible_primero(pia, 'input[value="Continuar" i], button:has-text("Continuar"), a:has-text("Continuar")')
+        if continuar:
+            etapa("inscribir: continuar")
+            continuar.click()
+            esperar(pia, 3)
+            continue
+        if apreto_finalizar:
+            return pia.inner_text("body")[:1500]
+        raise Problema("Confirmé el carrito pero no encontré cómo seguir (ni Continuar ni Finalizar).")
+    raise Problema("El recorrido de inscripción tuvo más pasos de los esperados.")
+
+
 # ---------------- Programa principal ----------------
 def avisar(filas, pia):
     total = sum(f["vacantes"] for f in filas)
@@ -364,7 +484,10 @@ def avisar(filas, pia):
             f"Pack {f['pack']} ({f['turno']}, {f['anio']}, {f['sede']}): {f['vacantes']} vacante(s)"
             for f in filas if f["vacantes"] > 0
         )
-        ntfy("¡HAY VACANTE EN UADE!", detalle + "\nEntrá YA a inscripciones y agregalo al carrito.", 5, "rotating_light")
+        if AUTO_INSCRIBIR:
+            ntfy("¡HAY VACANTE EN UADE!", detalle + "\nEstoy intentando inscribirte solo. Por las dudas entrá vos también.", 5, "rotating_light")
+        else:
+            ntfy("¡HAY VACANTE EN UADE!", detalle + "\nEntrá YA a inscripciones y agregalo al carrito.", 5, "rotating_light")
     elif MANUAL:
         captura = pia.screenshot(full_page=True)
         ntfy("Prueba OK: el robot funciona",
@@ -378,6 +501,7 @@ def avisar(filas, pia):
         resumen = "\n".join(f"Pack {f['pack']} ({f['turno']}, {f['anio']}): {f['vacantes']} vacantes" for f in filas)
         # Prioridad 1 = llega en silencio (sin sonido ni vibración)
         ntfy(f"Sin vacantes · {hora:%H:%M}", resumen + f"\nSigo revisando cada ~{max(1, round(INTERVALO_SEG / 60))} min.", 1, "hourglass")
+    return total
 
 
 def main():
@@ -393,6 +517,8 @@ def main():
     login_ok = False
     ultimo_aviso_error = 0.0
     errores_seguidos = 0
+    intento_fallido = False
+    inscripto = False
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -420,14 +546,37 @@ def main():
                         pia = abrir_packs(context, page)
                     pagina_actual = pia
                     filas = buscar_vacantes(pia)
-                    avisar(filas, pia)
+                    total = avisar(filas, pia)
                     errores_seguidos = 0
+                    if total > 0 and AUTO_INSCRIBIR and not intento_fallido:
+                        fila = next(f for f in filas if f["vacantes"] > 0)
+                        try:
+                            final = inscribir(pia, fila)
+                        except Exception as e:  # noqa: BLE001
+                            intento_fallido = True  # en esta vuelta no reintento: no quiero duplicar nada
+                            motivo = str(e) if isinstance(e, Problema) else f"Error en la etapa '{ETAPA}' ({type(e).__name__})."
+                            ntfy("⚠️ NO PUDE TERMINAR LA INSCRIPCIÓN",
+                                 motivo + "\nEntrá YA a inscripciones y terminala vos (el pack puede haber quedado en el carrito).",
+                                 5, "rotating_light", imagen=foto(pia))
+                            e.ya_avisado = True
+                            raise
+                        inscripto = True
+                        with open(MARCA_INSCRIPTO, "w") as fh:
+                            fh.write(ahora().isoformat())
+                        ntfy("✅ TE INSCRIBÍ EN EL PACK",
+                             f"Pack {fila['pack']} ({fila['turno']}, {fila['anio']}, {fila['sede']}).\n"
+                             "Lo que mostró la página al final:\n" + re.sub(r"\s+", " ", final)[:600] +
+                             "\nRevisalo en WebCampus / MiUADE (Mi Semana). Apago el vigilante.",
+                             5, "tada", imagen=foto(pia))
+                        break
                 except Exception as e:  # noqa: BLE001
                     errores_seguidos += 1
                     msg = str(e) if isinstance(e, Problema) else f"Error inesperado en la etapa '{ETAPA}' ({type(e).__name__})."
                     print("PROBLEMA:", msg)
                     # Avisa como mucho una vez por hora (en prueba, siempre)
-                    if MANUAL or time.time() - ultimo_aviso_error > 3600:
+                    if getattr(e, "ya_avisado", False):
+                        pass
+                    elif MANUAL or time.time() - ultimo_aviso_error > 3600:
                         ultimo_aviso_error = time.time()
                         captura = None
                         try:
@@ -448,7 +597,7 @@ def main():
                     pia = None
                     pagina_actual = None
 
-                if MANUAL:
+                if MANUAL or inscripto:
                     break
                 if time.time() - inicio > DURACION_MIN * 60:
                     print("Terminé este turno de vigilancia; el workflow me vuelve a lanzar.")
