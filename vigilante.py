@@ -212,6 +212,8 @@ def ir_a_inscripciones(page):
                 pass
             time.sleep(2)
         if page.locator("a.inscribite, a.link-inscripciones").count():
+            # Espero que la página termine de cargar sus scripts antes de tocar botones
+            esperar(page, 2)
             return
         # Por si hay una portada con botón de "Ingresar"
         boton = page.locator("a, button, input[type=submit]").filter(
@@ -249,10 +251,17 @@ def abrir_packs(context, page):
         pia = nueva.value
     except PWTimeout:
         pia = page  # se abrió en la misma pestaña
+    # La pestaña nueva arranca en blanco y recién después UADE la manda a la página de packs: espero a que llegue
     try:
-        pia.wait_for_load_state("networkidle", timeout=45000)
+        pia.wait_for_url(re.compile(r"inscripcionespia", re.I), timeout=60000)
     except PWTimeout:
         pass
+    try:
+        pia.wait_for_selector("select", timeout=60000)
+    except PWTimeout:
+        destino = urllib.parse.urlparse(pia.url)
+        raise Problema(f"La página de packs no terminó de cargar (quedó en {destino.netloc or 'blanco'}). Reintento solo.")
+    esperar(pia, 1)
     return pia
 
 
