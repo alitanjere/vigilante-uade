@@ -1,17 +1,21 @@
 """
 Vigilante de vacantes de packs UADE.
 
-Cada vez que corre:
+Qué hace:
   1. Entra a inscripciones.uade.edu.ar (login de Microsoft con tu mail UADE).
   2. Toca "¡INSCRIBITE!" en Packs y pasa el login de la página de packs (usuario tipo "azolotow").
   3. Elige turno y año, toca Buscar y lee la columna Vacantes.
   4. Si hay vacantes, te manda una notificación urgente al celular por ntfy.
+
+Modo prueba (PRUEBA=si): una sola revisión y te manda "Prueba OK" con captura.
+Modo continuo (PRUEBA=no): repite Buscar cada INTERVALO_SEG durante DURACION_MIN minutos.
 
 No imprime datos personales en los logs (el repo es público): solo mensajes genéricos.
 """
 
 import datetime
 import os
+import random
 import re
 import sys
 import time
@@ -34,12 +38,16 @@ TURNO = os.environ.get("TURNO", "MAÑANA")
 ANIO = os.environ.get("ANIO", "SEGUNDO AÑO")
 URL_INICIO = os.environ.get("URL_INICIO", "https://inscripciones.uade.edu.ar/")
 ORIGEN_PIA = os.environ.get("ORIGEN_PIA", "https://inscripcionespia.uade.edu.ar")
-MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+_prueba_default = "si" if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" else "no"
+MANUAL = os.environ.get("PRUEBA", _prueba_default).strip().lower() == "si"
+DURACION_MIN = float(os.environ.get("DURACION_MIN", "330"))
+INTERVALO_SEG = int(os.environ.get("INTERVALO_SEG", "240"))
 # Aviso cuando NO hay vacantes: "siempre" (cada revisión, en silencio), "hora" (~1 por hora) o "dia" (1 por día)
 AVISO_SIN_VACANTES = os.environ.get("AVISO_SIN_VACANTES", "siempre").strip().lower()
 ESTADO = "estado/sesion.json"
 
-AHORA = datetime.datetime.now(ZoneInfo("America/Argentina/Buenos_Aires"))
+def ahora():
+    return datetime.datetime.now(ZoneInfo("America/Argentina/Buenos_Aires"))
 HOSTS_MICROSOFT = ("login.microsoftonline.com", "login.live.com", "login.microsoft.com")
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -321,7 +329,8 @@ def elegir(pia, texto):
 def buscar_vacantes(pia):
     etapa("buscar pack")
     texto = sin_acentos(pia.inner_text("body")[:3000])
-    if "401" in texto or "UNAUTHORIZED" in texto or "NO AUTORIZADO" in texto:
+    sin_desplegables = pia.locator("select").count() == 0
+    if sin_desplegables and ("401" in texto or "UNAUTHORIZED" in texto or "NO AUTORIZADO" in texto):
         raise Problema("No pasó el login de la página de packs. Revisá el Secret UADE_USUARIO (y UADE_PASSWORD_PIA si es otra contraseña).")
     elegir(pia, TURNO)
     elegir(pia, ANIO)
@@ -337,6 +346,31 @@ def buscar_vacantes(pia):
 
 
 # ---------------- Programa principal ----------------
+def avisar(filas, pia):
+    total = sum(f["vacantes"] for f in filas)
+    hora = ahora()
+    print(f"[{hora:%H:%M}] Packs encontrados: {len(filas)} - vacantes totales: {total}")
+    if total > 0:
+        detalle = "\n".join(
+            f"Pack {f['pack']} ({f['turno']}, {f['anio']}, {f['sede']}): {f['vacantes']} vacante(s)"
+            for f in filas if f["vacantes"] > 0
+        )
+        ntfy("¡HAY VACANTE EN UADE!", detalle + "\nEntrá YA a inscripciones y agregalo al carrito.", 5, "rotating_light")
+    elif MANUAL:
+        captura = pia.screenshot(full_page=True)
+        ntfy("Prueba OK: el robot funciona",
+             f"Entró bien y leyó la tabla. Vacantes ahora: {total}.",
+             3, "white_check_mark", imagen=captura)
+    elif (
+        AVISO_SIN_VACANTES == "siempre"
+        or (AVISO_SIN_VACANTES == "hora" and hora.minute < 5)
+        or (AVISO_SIN_VACANTES == "dia" and hora.hour == 10 and hora.minute < 5)
+    ):
+        resumen = "\n".join(f"Pack {f['pack']} ({f['turno']}, {f['anio']}): {f['vacantes']} vacantes" for f in filas)
+        # Prioridad 1 = llega en silencio (sin sonido ni vibración)
+        ntfy(f"Sin vacantes · {hora:%H:%M}", resumen + f"\nSigo revisando cada ~{max(1, round(INTERVALO_SEG / 60))} min.", 1, "hourglass")
+
+
 def main():
     faltan = [n for n, v in (("UADE_EMAIL", EMAIL), ("UADE_PASSWORD", PASSWORD), ("UADE_USUARIO", USUARIO), ("NTFY_TOPIC", TOPIC)) if not v]
     if faltan:
@@ -344,8 +378,12 @@ def main():
         sys.exit(1)
 
     os.makedirs("estado", exist_ok=True)
+    inicio = time.time()
+    pia = None
     pagina_actual = None
     login_ok = False
+    ultimo_aviso_error = 0.0
+    errores_seguidos = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -359,56 +397,55 @@ def main():
         )
         context.set_default_timeout(30000)
         try:
-            page = context.new_page()
-            pagina_actual = page
-            ir_a_inscripciones(page)
-            login_ok = True
-            pia = abrir_packs(context, page)
-            pagina_actual = pia
-            filas = buscar_vacantes(pia)
-
-            total = sum(f["vacantes"] for f in filas)
-            print(f"Packs encontrados: {len(filas)} - vacantes totales: {total}")
-
-            if total > 0:
-                detalle = "\n".join(
-                    f"Pack {f['pack']} ({f['turno']}, {f['anio']}, {f['sede']}): {f['vacantes']} vacante(s)"
-                    for f in filas if f["vacantes"] > 0
-                )
-                ntfy("¡HAY VACANTE EN UADE!", detalle + "\nEntrá YA a inscripciones y agregalo al carrito.", 5, "rotating_light")
-            elif MANUAL:
-                captura = pia.screenshot(full_page=True)
-                ntfy("Prueba OK: el robot funciona",
-                     f"Entró bien y leyó la tabla. Vacantes ahora: {total}. Va a revisar solo cada ~5 minutos.",
-                     3, "white_check_mark", imagen=captura)
-            elif (
-                AVISO_SIN_VACANTES == "siempre"
-                or (AVISO_SIN_VACANTES == "hora" and AHORA.minute < 6)
-                or (AVISO_SIN_VACANTES == "dia" and AHORA.hour == 10 and AHORA.minute < 8)
-            ):
-                resumen = "\n".join(
-                    f"Pack {f['pack']} ({f['turno']}, {f['anio']}): {f['vacantes']} vacantes" for f in filas
-                )
-                # Prioridad 1 = llega en silencio (sin sonido ni vibración)
-                ntfy(f"Sin vacantes · {AHORA:%H:%M}", resumen + "\nSigo revisando cada ~5 min.", 1, "hourglass")
-
-        except Exception as e:  # noqa: BLE001
-            if isinstance(e, Problema):
-                msg = str(e)
-            else:
-                msg = f"Error inesperado en la etapa '{ETAPA}' ({type(e).__name__})."
-            print("PROBLEMA:", msg)
-            # En corridas automáticas avisa como mucho ~1 vez por hora para no llenarte de notificaciones
-            if MANUAL or AHORA.minute < 10:
-                captura = None
+            while True:
                 try:
-                    if pagina_actual is not None:
-                        captura = pagina_actual.screenshot(full_page=True)
-                except Exception:  # noqa: BLE001
-                    pass
-                ntfy("UADE: el robot tuvo un problema", msg, 4, "warning", imagen=captura)
-            if MANUAL:
-                sys.exit(1)
+                    if pia is None or pia.is_closed():
+                        page = context.new_page()
+                        pagina_actual = page
+                        ir_a_inscripciones(page)
+                        login_ok = True
+                        try:
+                            context.storage_state(path=ESTADO)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        pia = abrir_packs(context, page)
+                    pagina_actual = pia
+                    filas = buscar_vacantes(pia)
+                    avisar(filas, pia)
+                    errores_seguidos = 0
+                except Exception as e:  # noqa: BLE001
+                    errores_seguidos += 1
+                    msg = str(e) if isinstance(e, Problema) else f"Error inesperado en la etapa '{ETAPA}' ({type(e).__name__})."
+                    print("PROBLEMA:", msg)
+                    # Avisa como mucho una vez por hora (en prueba, siempre)
+                    if MANUAL or time.time() - ultimo_aviso_error > 3600:
+                        ultimo_aviso_error = time.time()
+                        captura = None
+                        try:
+                            if pagina_actual is not None and not pagina_actual.is_closed():
+                                captura = pagina_actual.screenshot(full_page=True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        extra = "" if MANUAL else "\nVoy a reintentar solo."
+                        ntfy("UADE: el robot tuvo un problema", msg + extra, 4, "warning", imagen=captura)
+                    if MANUAL:
+                        sys.exit(1)
+                    # Empiezo de cero en la próxima vuelta (nuevo login)
+                    for pg in list(context.pages):
+                        try:
+                            pg.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    pia = None
+                    pagina_actual = None
+
+                if MANUAL:
+                    break
+                if time.time() - inicio > DURACION_MIN * 60:
+                    print("Terminé este turno de vigilancia; el workflow me vuelve a lanzar.")
+                    break
+                espera = INTERVALO_SEG if errores_seguidos == 0 else min(INTERVALO_SEG * 2, 600)
+                time.sleep(espera + random.randint(0, 20))
         finally:
             if login_ok:
                 try:
